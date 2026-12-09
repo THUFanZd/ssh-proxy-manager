@@ -1,0 +1,6 @@
+/.state/
+/profiles.json
+/profiles.json.*.tmp
+/.env
+__pycache__/
+*.py[cod]
