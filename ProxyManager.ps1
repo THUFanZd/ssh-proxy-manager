@@ -578,6 +578,16 @@ function Exit-ManagerWindow {
 
 try {
     Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+    foreach ($profile in $session.Profiles) {
+        $monitor = Get-TunnelMonitorState -HostAlias $profile.HostAlias -RemotePort $profile.RemotePort -LocalPort $profile.LocalPort
+        if ($monitor.Relayed -and $monitor.Alive) {
+            $results = Get-ProfileResults $profile
+            Set-TunnelReconnectRequested -State $results.Reconnect -Requested $true
+            $results.LastIdentity = $monitor.Identity
+            $results.Monitor = '已恢复此隧道的自动重连监控。'
+        }
+    }
+    Update-Controls
     $session.Tray = New-Object Windows.Forms.NotifyIcon
     $trayMenu = New-Object Windows.Forms.ContextMenuStrip
     $openItem = $trayMenu.Items.Add('打开')

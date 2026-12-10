@@ -41,6 +41,34 @@ if ($monitor.Alive -or $monitor.Owned -or $monitor.Identity) {
     throw 'Monitoring adopted an unowned listener.'
 }
 
+& $tunnelModule {
+    $script:fixtureRelayStopped = $false
+    function script:Get-OwnedTunnel { return }
+    function script:Read-TunnelState {
+        [pscustomobject]@{ RelayId = '0123456789abcdef0123456789abcdef'; BackendPort = 40123 }
+    }
+    function script:Invoke-RelayControl {
+        param($hostAlias, $remotePort, $relayId, $action)
+        if ($action -eq 'stop') {
+            $script:fixtureRelayStopped = $true
+            return @{ status = 'Stopped' }
+        }
+        if ($action -ne 'status') { throw "Unexpected offline relay operation: $action" }
+        if ($script:fixtureRelayStopped) { return @{ status = 'Missing' } }
+        @{ status = 'Active'; backend = 40123 }
+    }
+    function script:Get-RemoteListener {
+        [pscustomobject]@{ ExitCode = 0; StdOut = ''; StdErr = '' }
+    }
+}
+
+if ((Get-TunnelStatus -HostAlias $fixtureAlias).Status -ne 'RelayWaiting') {
+    throw 'A surviving relay must remain eligible for reconnection after its SSH process is lost.'
+}
+if ((Stop-Tunnel -HostAlias $fixtureAlias).Status -ne 'Stopped') {
+    throw 'Manual stop failed to release an owned relay with no live SSH process.'
+}
+
 $now = [datetime]::UtcNow
 $watch = New-TunnelReconnectState
 $check = @{ State = $watch; Now = $now; ProcessAlive = $false; NetworkChanged = $false }

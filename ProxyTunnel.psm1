@@ -132,7 +132,7 @@ function Get-TunnelStatePath {
     Join-Path $script:stateDirectory ('{0}-{1}.json' -f $HostAlias.ToLowerInvariant(), $RemotePort)
 }
 
-function Get-OwnedTunnel {
+function Read-TunnelState {
     param([string]$HostAlias, [int]$RemotePort, [int]$LocalPort)
 
     $path = Get-TunnelStatePath $HostAlias $RemotePort
@@ -140,14 +140,25 @@ function Get-OwnedTunnel {
         return
     }
 
-    $process = $null
     try {
         $record = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($record.HostAlias -ne $HostAlias -or $record.RemotePort -ne $RemotePort -or
             $record.LocalPort -ne $LocalPort -or $record.LogName -notmatch '^[a-zA-Z0-9_.-]+\.ssh\.log$') {
             return
         }
+        $record
+    } catch {
+        return
+    }
+}
 
+function Get-OwnedTunnel {
+    param([string]$HostAlias, [int]$RemotePort, [int]$LocalPort)
+
+    $record = Read-TunnelState $HostAlias $RemotePort $LocalPort
+    if ($null -eq $record) { return }
+    $process = $null
+    try {
         $process = [System.Diagnostics.Process]::GetProcessById([int]$record.ProcessId)
         # Open the OS handle before verifying identity so a recycled PID cannot replace it.
         [void]$process.Handle
@@ -158,6 +169,7 @@ function Get-OwnedTunnel {
             return [pscustomobject]@{
                 Process = $ownedProcess
                 LogPath = Join-Path $script:stateDirectory $record.LogName
+                RelayId = Get-TunnelRelayId $record
             }
         }
     } catch {
@@ -177,7 +189,7 @@ function Get-TunnelMonitorState {
     )
 
     Assert-HostAlias $HostAlias
-    $state = [pscustomobject]@{ Alive = $false; Owned = $false; Identity = '' }
+    $state = [pscustomobject]@{ Alive = $false; Owned = $false; Identity = ''; Relayed = $false }
     $forward = Get-OwnedTunnel $HostAlias $RemotePort $LocalPort
     if ($null -eq $forward) { return $state }
 
@@ -187,6 +199,7 @@ function Get-TunnelMonitorState {
         if (-not $process.HasExited) {
             $state.Alive = $true
             $state.Owned = $true
+            $state.Relayed = [bool]$forward.RelayId
             $state.Identity = $identity
         }
         $state
@@ -199,7 +212,7 @@ function Get-TunnelMonitorState {
 
 function Save-TunnelState {
     param([string]$HostAlias, [int]$RemotePort, [int]$LocalPort,
-        [System.Diagnostics.Process]$Process, [string]$LogName)
+        [System.Diagnostics.Process]$Process, [string]$LogName, [string]$RelayId, [int]$BackendPort)
 
     [void][System.IO.Directory]::CreateDirectory($script:stateDirectory)
     $record = [ordered]@{
@@ -209,27 +222,69 @@ function Save-TunnelState {
         ProcessId = $Process.Id
         StartTicks = [string]$Process.StartTime.ToUniversalTime().Ticks
         LogName = $LogName
+        RelayId = $RelayId
+        BackendPort = $BackendPort
     }
     $path = Get-TunnelStatePath $HostAlias $RemotePort
-    [System.IO.File]::WriteAllText($path, ($record | ConvertTo-Json -Compress))
+    $temporary = "$path.$([guid]::NewGuid().ToString('N')).tmp"
+    [System.IO.File]::WriteAllText($temporary, ($record | ConvertTo-Json -Compress))
+    if ([System.IO.File]::Exists($path)) {
+        [System.IO.File]::Replace($temporary, $path, [System.Management.Automation.Language.NullString]::Value)
+    } else {
+        [System.IO.File]::Move($temporary, $path)
+    }
 }
 
-function Test-SshForwardConfirmation {
-    param([string]$LogPath, [int]$RemotePort, [int]$LocalPort)
+function Get-TunnelRelayId {
+    param($Record)
 
-    $confirmation = "remote forward success for: listen 127.0.0.1:$RemotePort, connect 127.0.0.1:$LocalPort"
+    if ($null -ne $Record -and $null -ne $Record.PSObject.Properties['RelayId'] -and
+        $Record.RelayId -cmatch '^[a-f0-9]{32}$') { $Record.RelayId }
+}
+
+function Read-SshTunnelLog {
+    param([string]$LogPath)
+
     try {
         $stream = [System.IO.File]::Open($LogPath, [System.IO.FileMode]::Open,
             [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
         try {
             $reader = [System.IO.StreamReader]::new($stream)
-            try { return $reader.ReadToEnd().Contains($confirmation) } finally { $reader.Dispose() }
+            try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
         } finally {
             $stream.Dispose()
         }
     } catch [System.IO.IOException] {
-        return $false
+        return ''
     }
+}
+
+function Test-SshForwardConfirmation {
+    param([string]$LogPath, [int]$RemotePort, [int]$LocalPort)
+
+    (Read-SshTunnelLog $LogPath).Contains(
+        "remote forward success for: listen 127.0.0.1:$RemotePort, connect 127.0.0.1:$LocalPort")
+}
+
+function Invoke-RelayControl {
+    param([string]$HostAlias, [int]$RemotePort, [string]$RelayId, [string]$Action,
+        [int]$BackendPort, [string]$Identity)
+
+    $source = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'remote_relay.py') -Raw -Encoding UTF8
+    $request = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((@{
+        port = $RemotePort; owner = $RelayId; action = $Action; backend = $BackendPort; identity = $Identity
+    } | ConvertTo-Json -Compress)))
+    $script = @("python3 - '$request' <<'SSH_PROXY_RELAY_PY'", $source.TrimEnd(), 'SSH_PROXY_RELAY_PY', '') -join [char]10
+    $response = Invoke-ManagerSsh -HostAlias $HostAlias -Script $script
+    if ($response.ExitCode -ne 0) {
+        return [pscustomobject]@{ status = 'Unreachable'; message = $response.StdErr.Trim() }
+    }
+    $prefix = 'SSH_PROXY_RELAY='
+    $line = $response.StdOut -split '\r?\n' | Where-Object { $_.StartsWith($prefix) } | Select-Object -Last 1
+    if (-not $line) {
+        return [pscustomobject]@{ status = 'Error'; message = '远端转发程序未返回状态。' }
+    }
+    $line.Substring($prefix.Length) | ConvertFrom-Json -ErrorAction Stop
 }
 
 function Get-RemoteListener {
@@ -279,13 +334,36 @@ function Get-TunnelStatus {
         Assert-HostAlias $HostAlias
         $forward = Get-OwnedTunnel $HostAlias $RemotePort $LocalPort
         $owned = $null -ne $forward
+        $record = Read-TunnelState $HostAlias $RemotePort $LocalPort
+        $relayId = Get-TunnelRelayId $record
+        if ($relayId) {
+            $relay = Invoke-RelayControl $HostAlias $RemotePort $relayId 'status'
+            switch ($relay.status) {
+                'Active' {
+                    if ($owned -and $relay.backend -eq $record.BackendPort) {
+                        return New-TunnelResult -Status Running -Owned $true -Listener "127.0.0.1:$RemotePort" `
+                            -Message "远程 $RemotePort 经 SSH 临时端口 $($relay.backend) 转发到本机 $LocalPort。"
+                    }
+                    return New-TunnelResult -Status RelayWaiting -Owned $owned -Message '远端转发入口仍在，等待本机重建 SSH 隧道。'
+                }
+                'Waiting' {
+                    return New-TunnelResult -Status RelayWaiting -Owned $owned -Message '远端转发入口正在等待可用的 SSH 隧道。'
+                }
+                'Occupied' {
+                    return New-TunnelResult -Status Occupied -Owned $owned -Message "远程端口 $RemotePort 由另一个转发程序管理。"
+                }
+                { $_ -in @('Unreachable', 'Error') } {
+                    return New-TunnelResult -Status $relay.status -Owned $owned -Message "无法核实远端转发入口。$($relay.message)"
+                }
+            }
+        }
         $response = Get-RemoteListener $HostAlias $RemotePort
         if ($response.ExitCode -ne 0) {
             return New-TunnelResult -Status Unreachable -Owned $owned -Message "无法核实远程监听。$($response.StdErr.Trim())"
         }
 
         $listener = $response.StdOut.Trim()
-        if ($owned -and $listener -eq "127.0.0.1:$RemotePort" -and
+        if ($owned -and -not $relayId -and $listener -eq "127.0.0.1:$RemotePort" -and
             (Test-SshForwardConfirmation $forward.LogPath $RemotePort $LocalPort)) {
             return New-TunnelResult -Status Running -Owned $true -Listener $listener -Message "远程 $listener 正在监听。"
         }
@@ -341,6 +419,18 @@ function Assert-LocalProxyListening {
     }
 }
 
+function Stop-OwnedSsh {
+    param($Forward)
+
+    $process = $Forward.Process
+    try {
+        try { $process.Kill() } catch [System.InvalidOperationException] { }
+        if (-not $process.WaitForExit(4000)) { throw 'SSH 进程尚未退出。' }
+    } finally {
+        $process.Dispose()
+    }
+}
+
 function Start-Tunnel {
     [CmdletBinding()]
     param(
@@ -351,7 +441,7 @@ function Start-Tunnel {
 
     Invoke-TunnelLock $HostAlias $RemotePort {
         $before = Get-TunnelStatus -HostAlias $HostAlias -RemotePort $RemotePort -LocalPort $LocalPort
-        if ($before.Status -ne 'Ready') {
+        if ($before.Status -notin @('Ready', 'RelayWaiting')) {
             return $before
         }
 
@@ -362,31 +452,55 @@ function Start-Tunnel {
             }
         }
         Assert-LocalProxyListening $LocalPort
+        if ($before.Status -eq 'RelayWaiting' -and $before.Owned) {
+            $oldForward = Get-OwnedTunnel $HostAlias $RemotePort $LocalPort
+            if ($null -ne $oldForward) { Stop-OwnedSsh $oldForward }
+        }
+        $relayId = Get-TunnelRelayId (Read-TunnelState $HostAlias $RemotePort $LocalPort)
+        if (-not $relayId) { $relayId = [guid]::NewGuid().ToString('N') }
         [void][System.IO.Directory]::CreateDirectory($script:stateDirectory)
         $logName = '{0}-{1}-{2}.ssh.log' -f $HostAlias.ToLowerInvariant(), $RemotePort, [guid]::NewGuid().ToString('N')
         $logPath = Join-Path $script:stateDirectory $logName
-        $forward = '127.0.0.1:{0}:127.0.0.1:{1}' -f $RemotePort, $LocalPort
+        $forward = "127.0.0.1:0:127.0.0.1:$LocalPort"
         $arguments = $script:sshOptions + @('-v', '-nNT', '-o', 'ExitOnForwardFailure=yes',
             '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=3', '-R', $forward, $HostAlias)
         $process = New-SshProcess -Arguments $arguments -LogPath $logPath
         $committed = $false
         try {
-            Save-TunnelState $HostAlias $RemotePort $LocalPort $process $logName
             $timer = [System.Diagnostics.Stopwatch]::StartNew()
-            while (-not ($confirmed = Test-SshForwardConfirmation $logPath $RemotePort $LocalPort) -and
-                -not $process.HasExited -and $timer.Elapsed.TotalSeconds -lt 18) {
+            $backendPort = 0
+            $allocationPattern = 'Allocated port (\d+) for remote forward to 127\.0\.0\.1:{0}(?:\s|$)' -f $LocalPort
+            while (-not $process.HasExited -and $timer.Elapsed.TotalSeconds -lt 18) {
+                if ((Read-SshTunnelLog $logPath) -match $allocationPattern) {
+                    $backendPort = [int]$Matches[1]
+                    break
+                }
                 Start-Sleep -Milliseconds 200
             }
-            if (-not $confirmed -or $process.HasExited) {
-                throw "SSH 未确认这条转发。日志位于 $logPath。"
+            if ($backendPort -lt 1024 -or $backendPort -gt 65535 -or $backendPort -eq $RemotePort -or $process.HasExited) {
+                throw "SSH 未分配可用的远端临时端口。日志位于 $logPath。"
             }
-
-            $response = Get-RemoteListener -HostAlias $HostAlias -RemotePort $RemotePort
-            if ($process.HasExited -or $response.ExitCode -ne 0 -or $response.StdOut.Trim() -ne "127.0.0.1:$RemotePort") {
-                throw "未能确认新的回环隧道。SSH 日志位于 $logPath。"
+            $probe = Invoke-RelayControl $HostAlias $RemotePort $relayId 'probe' -BackendPort $backendPort
+            if ($probe.status -ne 'Probed') { throw "无法验证 SSH 临时端口。$($probe.message)" }
+            $timer.Restart()
+            $confirmation = "connected to 127.0.0.1 port $LocalPort"
+            while (-not $process.HasExited -and -not (Read-SshTunnelLog $logPath).Contains($confirmation) -and
+                $timer.Elapsed.TotalSeconds -lt 4) {
+                Start-Sleep -Milliseconds 100
+            }
+            if ($process.HasExited -or -not (Read-SshTunnelLog $logPath).Contains($confirmation)) {
+                throw "SSH 临时端口未能转发到本机代理。日志位于 $logPath。"
+            }
+            Save-TunnelState $HostAlias $RemotePort $LocalPort $process $logName $relayId $backendPort
+            $activated = Invoke-RelayControl $HostAlias $RemotePort $relayId 'activate' `
+                -BackendPort $backendPort -Identity $probe.identity
+            if ($activated.status -ne 'Active' -or $process.HasExited) {
+                $detail = if ($activated.PSObject.Properties['message']) { $activated.message } else { $activated.status }
+                throw "远端转发入口未能启用。$detail"
             }
             $committed = $true
-            New-TunnelResult -Status Running -Owned $true -Started $true -Listener "127.0.0.1:$RemotePort" -Message "隧道已启动。远程 $RemotePort 转发到本机 $LocalPort。"
+            New-TunnelResult -Status Running -Owned $true -Started $true -Listener "127.0.0.1:$RemotePort" `
+                -Message "隧道已启动。远程 $RemotePort 经临时端口 $backendPort 转发到本机 $LocalPort。"
         } finally {
             if (-not $committed -and -not $process.HasExited) {
                 try { $process.Kill() } catch [System.InvalidOperationException] { }
@@ -406,24 +520,21 @@ function Stop-Tunnel {
 
     Invoke-TunnelLock $HostAlias $RemotePort {
         $forward = Get-OwnedTunnel $HostAlias $RemotePort $LocalPort
-        if ($null -eq $forward) {
-            return Get-TunnelStatus -HostAlias $HostAlias -RemotePort $RemotePort -LocalPort $LocalPort
-        }
-        $process = $forward.Process
-
-        try {
-            try { $process.Kill() } catch [System.InvalidOperationException] { }
-            if (-not $process.WaitForExit(4000)) {
-                throw 'SSH 进程尚未退出。'
+        if ($null -ne $forward) { Stop-OwnedSsh $forward }
+        $relayId = Get-TunnelRelayId (Read-TunnelState $HostAlias $RemotePort $LocalPort)
+        $relayStopped = $false
+        if ($relayId) {
+            $relay = Invoke-RelayControl $HostAlias $RemotePort $relayId 'stop'
+            if ($relay.status -notin @('Stopped', 'Missing', 'Occupied')) {
+                return New-TunnelResult -Status $relay.status -Message "未能停止远端转发入口。$($relay.message)"
             }
-        } finally {
-            $process.Dispose()
+            $relayStopped = $relay.status -eq 'Stopped'
         }
         $after = Get-TunnelStatus -HostAlias $HostAlias -RemotePort $RemotePort -LocalPort $LocalPort
-        if ($after.Status -eq 'Ready') {
+        if ($after.Status -eq 'Ready' -and ($null -ne $forward -or $relayStopped)) {
             return New-TunnelResult -Status Stopped -Message "隧道已停止，远程端口 $RemotePort 已释放。"
         }
-        $after.Message = '本工具的隧道进程已停止。' + $after.Message
+        if ($null -ne $forward -or $relayStopped) { $after.Message = '本工具的隧道已停止。' + $after.Message }
         $after
     }
 }
